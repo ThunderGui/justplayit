@@ -2,10 +2,12 @@ import { Boom } from '@hapi/boom';
 import {
   DisconnectReason,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   isJidGroup,
   makeWASocket,
   useMultiFileAuthState,
   type WASocket,
+  type WAVersion,
   type proto,
 } from 'baileys';
 import fs from 'node:fs';
@@ -56,7 +58,7 @@ export async function startWhatsApp(onMessage: MessageHandler): Promise<WhatsApp
   fs.mkdirSync(config.authDir, { recursive: true });
 
   const { state, saveCreds } = await useMultiFileAuthState(config.authDir);
-  const { version } = await fetchLatestBaileysVersion();
+  let version = await resolveWaVersion();
 
   let socket: WASocket | null = null;
   let connected = false;
@@ -201,7 +203,12 @@ export async function startWhatsApp(onMessage: MessageHandler): Promise<WhatsApp
         const delay = Math.min(30_000, 2_000 * 2 ** reconnectAttempts);
         reconnectAttempts++;
         logger.warn({ statusCode, delay }, 'connection closed, reconnecting');
-        setTimeout(connect, delay);
+        setTimeout(async () => {
+          // WhatsApp has stopped accepting the revision we announce; look it up
+          // again rather than retrying one that will never get through.
+          if (statusCode === VERSION_REJECTED) version = await resolveWaVersion();
+          connect();
+        }, delay);
       }
     });
 
@@ -308,6 +315,33 @@ export async function startWhatsApp(onMessage: MessageHandler): Promise<WhatsApp
       await socket?.logout();
     },
   };
+}
+
+/** WhatsApp's close code for a client revision older than it still accepts. */
+const VERSION_REJECTED = 405;
+
+/**
+ * The WhatsApp Web revision to announce. WhatsApp refuses revisions older than
+ * its current cutoff with a 405, and Baileys' published constant (what
+ * fetchLatestBaileysVersion reads, falling back to the one bundled with the
+ * package) lags behind it: on 2026-12-01 it fell below the cutoff and every
+ * reconnect was refused for over a day. So ask web.whatsapp.com for the live
+ * revision first, and use Baileys' constant only if that lookup fails.
+ */
+async function resolveWaVersion(): Promise<WAVersion> {
+  // Neither lookup throws — on failure each returns the bundled constant with
+  // isLatest false. The timeout keeps a stalled request from holding up startup.
+  const live = await fetchLatestWaWebVersion({ timeout: 10_000 });
+  if (live.isLatest) {
+    logger.info({ version: live.version.join('.') }, 'using live WhatsApp Web version');
+    return live.version;
+  }
+  const published = await fetchLatestBaileysVersion({ timeout: 10_000 });
+  logger.warn(
+    { version: published.version.join('.'), isLatest: published.isLatest },
+    'live WhatsApp Web version unavailable, using the Baileys published one',
+  );
+  return published.version;
 }
 
 /**
